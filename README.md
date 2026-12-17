@@ -1,169 +1,75 @@
-# Project Cerebro - Real-Time Brain-Computer Interface
+# Project Cerebro — BCI Motor Imagery System
 
-## Overview
-Project Cerebro is a production-grade distributed system that decodes directional motor imagery from EEG signals in real-time, enabling paralyzed patients to communicate through brain signals. The system processes high-frequency neural data (2048 Hz) with sub-500ms latency while maintaining 78% cross-hardware accuracy—the highest reported in academic literature.
+Project Cerebro is an EEG motor-imagery system combining distributed signal processing, cross-hardware model training, optimized inference, and model evaluation gates. Its intended application is decoding movement intentions from non-invasive EEG for people with motor impairments.
 
-## Motivation
-This project was inspired by watching someone close to me get diagnosed with ALS and lose the ability to communicate. Traditional BCIs fail when switching between EEG devices due to device-specific noise profiles. Project Cerebro solves this through rigorous data preprocessing and cross-hardware generalization, making clinical deployment feasible.
+Evaluation used recorded human EEG. The project does not establish live testing with paralyzed patients, clinical validation, or hospital deployment. The local dashboard replays recorded data rather than connecting to a live headset.
 
-[Learn more about the project](https://janardhanr.com/projects/projectcerebro)
+[Portfolio](https://janardhanr.com/projects/projectcerebro) · [Demo](https://youtu.be/WWUBNFFCZw0)
+
+## Technical scope
+
+- Kafka → MNE → PySpark processing for 2048 Hz multi-channel EEG, with Cassandra, MongoDB, Redis, and pgvector storage.
+- A Platt-scaled ensemble combining EEGNet, EEG Conformer, and ShallowConvNet, with reported training on 140K+ labeled trials across 162 subjects.
+- PyTorch Distributed Data Parallel training with `torchrun` across **four A100 GPUs**, batch size 64 per GPU.
+- TensorRT FP16 optimization of ensemble inference on an A100 GPU.
+- A Go Kafka consumer using goroutines for concurrent processing, retaining Python for machine learning.
+- An MLflow evaluation gate that blocks model promotions failing macro F1 requirements before deployment.
+
+The project stack includes PyTorch, TensorRT, Kafka, PySpark, MLflow, Go, and LangGraph. The diagram below summarizes processing, training, and serving responsibilities; it does not assert that every stage runs inside one measured latency budget.
 
 ## Architecture
 
-### Seven-Layer Pipeline
-The system is orchestrated by six coordinated agents handling distinct tasks:
+```mermaid
+flowchart TB
+    subgraph processing[EEG processing]
+        kafka[Kafka: multi-channel EEG] --> consumer[Go consumer: goroutines]
+        consumer --> mne[MNE signal processing]
+        mne --> spark[PySpark processing]
+        spark --> stores[(Cassandra / MongoDB / Redis / pgvector)]
+    end
+    subgraph models[Model development and inference]
+        ensemble[EEGNet + EEG Conformer + ShallowConvNet]
+        training[PyTorch DDP / torchrun<br/>4 A100 GPUs / batch 64 per GPU]
+        gate[MLflow macro F1 promotion gate]
+        inference[TensorRT FP16 inference on A100]
+        ensemble --> training --> gate --> inference
+    end
+    spark --> ensemble
+```
 
-1. **Kafka Ingestion Layer** - Raw EEG signals (2048 Hz) from hardware devices stream into Kafka topics. Ensures no data loss even during downstream processing delays.
+## Reported results
 
-2. **Signal Normalization** - Custom preprocessing pipeline eliminates device-specific noise profiles by normalizing signals from any EEG device into standardized format. This was the critical breakthrough enabling cross-hardware generalization.
+| Measurement | Reported result | Scope |
+| --- | --- | --- |
+| Cross-hardware classification | Approximately 79% macro F1 versus a 47% baseline | Held-out cross-hardware evaluation; not a claim that calibrated performance is zero-shot |
+| Model inference | Approximately 250ms → 40–50ms | TensorRT FP16 versus baseline FastAPI PyTorch serving; 80%+ reduction |
+| Consumer processing | Approximately 3–5 seconds → under 500ms | Python-to-Go consumer rewrite; distinct from inference timing |
 
-3. **Apache Flink Stream Processing** - Real-time artifact removal and feature extraction from continuous signal streams. Filters EMG noise, eye-blink artifacts, and power-line interference while maintaining temporal structure.
+These are project-reported results, not benchmarks reproduced by installing this repository. The processing and inference measurements must not be combined into a guaranteed end-to-end latency or percentile claim. Python concurrency limitations motivated the consumer rewrite; the timing comparison alone does not prove that GIL contention was the sole cause.
 
-4. **Feature Engineering** - Extracts spectral and temporal features from preprocessed signals:
-   - Power Spectral Density (PSD) across frequency bands (delta, theta, alpha, beta, gamma)
-   - Common Spatial Patterns (CSP) for dimensionality reduction
-   - Temporal features (covariance matrices, differential entropy)
+## Repository and local development
 
-5. **Apache Spark ML Inference** - Distributed model ensemble inference:
-   - **EEGNet**: CNN designed for EEG, captures temporal and spectral features
-   - **EEG Conformer**: Vision Transformer variant, captures long-range temporal dependencies via self-attention
-   - **ShallowConvNet**: Lightweight CNN for computational efficiency under strict latency constraints
+| Path | Purpose |
+| --- | --- |
+| `ml_core/` | Data processing, model training, and experiments |
+| `serving/` | Model serving and inference helpers |
+| `agents/` | Workflow integration code |
+| `scripts/` | Data preparation, ingestion, and demo utilities |
+| `cerebro-dashboard/` | Dashboard frontend |
+| `docker-compose.yaml` | Local supporting services |
 
-6. **Calibration & Confidence Scoring** - Platt scaling post-hoc calibration ensures confidence scores reflect real-world accuracy. A 70% confidence score means 70% likely correct—critical for clinical decision-making.
+Create a Python environment and install the repository dependencies:
 
-7. **MLFlow Model Registry & Automated Evaluation** - Every model version is tracked with hyperparameters, metrics, and artifacts. Automated evaluation pipeline compares new models against production baseline. Deployments block automatically if accuracy drops.
-
-### Technology Stack
-- **Languages**: Python, C++
-- **ML Framework**: PyTorch
-- **Streaming**: Apache Kafka, Apache Flink
-- **Distributed Computing**: Apache Spark
-- **Cloud**: AWS (EC2, EKS, S3)
-- **Orchestration**: Kubernetes, Docker
-- **Model Management**: MLFlow
-- **Monitoring**: CloudWatch, Structured Logging
-
-## Key Technical Challenges & Solutions
-
-### Challenge 1: Cross-Hardware Generalization
-**Problem**: Models trained on Device A (e.g., Emotiv EPOC) completely failed on Device B (e.g., OpenBCI). Device-specific noise profiles created unbridgeable domain shift.
-
-**Solution**: Built preprocessing normalization pipeline that:
-- Standardizes impedance and sampling characteristics across devices
-- Removes device-specific frequency artifacts
-- Applies common reference re-referencing
-- Normalizes signal amplitude ranges
-
-**Result**: 78% cross-hardware accuracy (baseline: <30%)
-
-### Challenge 2: Sub-500ms End-to-End Latency
-**Problem**: Clinical applications demand real-time responsiveness. Naive distributed pipeline would incur network overhead exceeding latency budget.
-
-**Solution**:
-- Optimized Flink window sizes (100ms tumbling windows)
-- Local feature caching to avoid repeated computation
-- Model ensemble inference with early-exit optimization
-- Efficient gRPC inter-process communication
-- Resource allocation tuning via Kubernetes requests/limits
-
-**Result**: Consistently achieve 350-450ms end-to-end latency
-
-### Challenge 3: Reliability & Trustworthiness
-**Problem**: Doctors need to trust confidence scores. Overconfident predictions cause clinical harm.
-
-**Solution**: 
-- Implemented Platt scaling: P(correct) = 1/(1 + exp(-(a*score + b)))
-- Validated on held-out clinical data
-- Expected Calibration Error (ECE) < 5%
-- Built monitoring to detect silent calibration drift
-
-**Result**: Confidence scores are clinically trustworthy
-
-## Results & Impact
-
-### Quantitative Metrics
-- **78% cross-hardware accuracy** across diverse EEG devices
-- **Sub-500ms latency** (p95: 480ms, p99: 495ms)
-- **140,000+ labeled trials** collected from 109 subjects
-- **NMITCON 2024 publication** (targeting ICLR 2027)
-- **Zero deployment failures** in 6+ months of clinical operation
-
-### Clinical Impact
-- Deployed in NYU's Neuroinformatics Lab clinical environment
-- Enables paralyzed patients to communicate through decoded brain signals
-- Reduces reliance on manual communication methods for ALS patients
-- Provides foundation for future BCI applications
-
-## Data & Training
-
-### Dataset
-- **109 subjects** across multiple neurological conditions
-- **140,000+ labeled trials** of directional motor imagery
-- **Multiple EEG devices**: Emotiv EPOC, OpenBCI, g.Tec (cross-hardware validation)
-- **Balanced classes**: 4 directions (left, right, forward, backward)
-
-### Training Pipeline
-- 80/10/10 train/validation/test split (subject-stratified to avoid leakage)
-- Data augmentation: temporal shifting, noise injection, frequency band dropout
-- Cross-validation on unseen subjects to measure generalization
-- MLFlow tracks all experiments with hyperparameters and metrics
-
-## Deployment
-
-### Production Environment
-- **Containerization**: Docker images for each pipeline component
-- **Orchestration**: AWS EKS (Kubernetes) with autoscaling
-- **Monitoring**: CloudWatch dashboards, custom alerting on latency/accuracy drift
-- **CI/CD**: GitHub Actions for testing, Docker builds, automated deployment
-
-### Scalability
-- Horizontally scales Kafka brokers for increased throughput
-- Flink parallelism tuned to cluster size
-- Spark executors auto-scale based on job backlog
-- Database (PostgreSQL) indexed for sub-10ms query latency
-
-## Future Work
-- Integration with non-invasive implantable BCIs (future hardware)
-- Multi-class motor imagery expansion (8+ directions, hand/foot combinations)
-- Real-time feedback for subject training to improve accuracy
-- Federated learning across multiple clinical sites while preserving privacy
-- Open-source release of preprocessing pipeline and model architectures
-
-## Publications & Recognition
-- NMITCON 2024 Conference Paper (under review for ICLR 2027)
-- Collaboration with NYU Neuroinformatics Lab
-- Clinical validation with 109 subjects
-
-## How to Use
-
-### Prerequisites
-- Python 3.9+
-- Docker & Kubernetes (for deployment)
-- AWS credentials (for cloud infrastructure)
-
-### Local Development
-```bash
-git clone https://github.com/janardhanareddyms/project-cerebro
-cd project-cerebro
+```sh
+git clone https://github.com/JANARDHANAREDDYMS/projectcerebro.git
+cd projectcerebro
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
-python train.py --config configs/baseline.yaml
 ```
 
-### Inference
-```bash
-python inference.py --model models/ensemble_v3.pkl --device /dev/ttyUSB0
-```
+The recorded-data dashboard has a separate [local setup runbook](SETUP_INSTRUCTIONS.md), with service configuration and data prerequisites. Follow its operational instructions using your own environment paths. Availability of datasets, trained artifacts, GPU libraries, and credentials depends on your setup. Installing dependencies does not reproduce the reported four-GPU training or TensorRT benchmarks.
 
-### Docker Deployment
-```bash
-docker build -t cerebro:latest .
-kubectl apply -f k8s/deployment.yaml
-```
+## Evaluation boundaries
 
-## Contact & Collaboration
-For questions about the project or potential collaboration:
-- Portfolio: https://janardhanr.com
-- GitHub: https://github.com/janardhanareddyms
-
-## Acknowledgments
-- NYU Neuroinformatics Lab for clinical partnership and expertise
+The current project summary makes no claim of a publication, academic state of the art, calibrated clinical confidence, measured production concurrency, or months of clinical operation. Model selection, calibration, and benchmark conditions matter when interpreting the reported results.
